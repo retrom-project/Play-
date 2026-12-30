@@ -33,11 +33,27 @@ export async function createRetromPlay(options) {
   let crashed = false;
   let pendingPauseOp = false;
   let paused = false;
+  let pthreadsTerminated = false;
   const reader = options.content.disc;
   const ioState = {
     active: () => ioActive || Boolean(module?.discImageDevice?.isIoActive?.()),
     epoch: () => ioEpoch,
   };
+  function silenceWorker(worker) {
+    if (!worker) {return;}
+    try {worker.onerror = event => {event?.preventDefault?.();};} catch {}
+    try {worker.onmessage = null;} catch {}
+  }
+  function terminatePthreads() {
+    const pt = module?.PThread;
+    if (!pt) {return;}
+    for (const worker of pt.runningWorkers ?? []) {silenceWorker(worker);}
+    for (const worker of pt.unusedWorkers ?? []) {silenceWorker(worker);}
+    for (const worker of Object.values(pt.pthreads ?? {})) {silenceWorker(worker);}
+    if (pthreadsTerminated) {return;}
+    pthreadsTerminated = true;
+    try {pt.terminateAllThreads?.();} catch {}
+  }
   const onContentIo = phase => {
     if (phase === 'start') {
       ioActive = true;
@@ -45,12 +61,16 @@ export async function createRetromPlay(options) {
     } else if (phase === 'error') {
       ioAborted = true;
       crashed = true;
+      // Silence and terminate pthreads before disc-device.mjs sets isDone()=true,
+      // preventing a doomed C++ polling thread from waking up and throwing uncaught.
+      terminatePthreads();
     } else {
       ioActive = false;
       ioEpoch += 1;
     }
   };
   const reportFailure = error => {
+    terminatePthreads();
     if (stopped || failure) {return;}
     failure = error instanceof Error ? error : Error('PLAY_RUNTIME_FAILED');
     options.onFailure?.(failure);
@@ -64,10 +84,10 @@ export async function createRetromPlay(options) {
     stopped = true;
     options.signal?.removeEventListener('abort', onStartupAbort);
     input?.stop();
-    // Close discImageDevice first to immediately abort any in-flight reader.readInto / NetworkWait.
+    // Silence and terminate pthreads FIRST before closing discImageDevice so no
+    // doomed C++ polling thread wakes up to throw an uncaught worker exception.
+    terminatePthreads();
     try {module?.discImageDevice?.close();} catch {}
-    // Terminate pthreads directly without invoking potentially deadlocked C++ mailbox calls.
-    try {module?.PThread?.terminateAllThreads?.();} catch {}
     for (const context of Object.values(module?.AL?.contexts ?? {})) {
       if (context?.audioCtx?.close) {
         await Promise.race([

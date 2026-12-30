@@ -46,7 +46,7 @@ export function discDevice(module, reader, reportFailure, onIo) {
     getFileSize: () => reader.sizeBytes,
     isDone: () => done,
     isIoActive: () => !done,
-    hasError: () => failed || closed,
+    hasError: () => failed,
     close() {closed = true; active?.abort(Error('CONTENT_IO_ABORTED'));},
   };
 }

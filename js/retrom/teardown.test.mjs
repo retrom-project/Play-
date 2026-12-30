@@ -44,17 +44,38 @@ function createClock() {
 async function createPlayHarness({clock, pollImpl, readIntoImpl, framesFn = () => 1, audioCloseHang = false} = {}) {
   const requests = [];
   const failures = [];
+  const events = [];
   let terminated = 0;
   let nativeModule = null;
   let onAbortCb = null;
   let opBusy = false;
+  let workerErrorThrown = false;
+  const fakeWorker = {
+    onerror(e) {
+      workerErrorThrown = true;
+      throw e;
+    },
+    onmessage() {},
+    terminate() {},
+  };
 
   const factory = async opts => {
     onAbortCb = opts.onAbort;
     const mod = {
       HEAPU8: new Uint8Array(65536),
       FS: {mkdirTree() {}, unlink() {}},
-      PThread: {terminateAllThreads() {terminated += 1;}},
+      PThread: {
+        runningWorkers: [fakeWorker],
+        unusedWorkers: [],
+        pthreads: {1: fakeWorker},
+        terminateAllThreads() {
+          events.push('terminateAllThreads');
+          terminated += 1;
+          this.runningWorkers = [];
+          this.unusedWorkers = [];
+          this.pthreads = {};
+        },
+      },
       AL: {
         contexts: {
           1: {
@@ -171,6 +192,9 @@ async function createPlayHarness({clock, pollImpl, readIntoImpl, framesFn = () =
     options,
     requests,
     failures,
+    events,
+    fakeWorker,
+    getWorkerErrorThrown: () => workerErrorThrown,
     getModule: () => nativeModule,
     getTerminated: () => terminated,
     triggerAbort: () => onAbortCb?.(),
@@ -254,7 +278,7 @@ test('Play pause during active disc IO yields cleanly and resume drains pending 
   await handle.stop();
 });
 
-test('Play stop closes discImageDevice first, bounds hung AudioContext close, and skips C++ calls after crash', async () => {
+test('Play stop silences and terminates pthreads before closing discImageDevice, and bounds hung AudioContext close', async () => {
   const clock = createClock();
   let activeSignal = null;
   const h = await createPlayHarness({
@@ -263,7 +287,10 @@ test('Play stop closes discImageDevice first, bounds hung AudioContext close, an
     readIntoImpl: (_offset, _out, signal) => {
       activeSignal = signal;
       return new Promise((_resolve, reject) => {
-        signal.addEventListener('abort', () => reject(signal.reason ?? Error('CONTENT_IO_ABORTED')), {once: true});
+        signal.addEventListener('abort', () => {
+          h.events.push('discReadAborted');
+          reject(signal.reason ?? Error('CONTENT_IO_ABORTED'));
+        }, {once: true});
       });
     },
   });
@@ -279,6 +306,19 @@ test('Play stop closes discImageDevice first, bounds hung AudioContext close, an
   await clock.flushMicrotasks();
   assert.equal(activeSignal.aborted, true, 'stop must abort in-flight disc read immediately');
   assert.equal(h.getTerminated(), 1, 'stop must terminate pthreads cleanly');
+  assert.deepEqual(
+    h.events.slice(0, 2),
+    ['terminateAllThreads', 'discReadAborted'],
+    'pthreads must be terminated BEFORE discImageDevice.close() aborts active read',
+  );
+  assert.equal(mod.discImageDevice.hasError(), false, 'clean close must not mark hasError() for C++ to throw');
+
+  // Even if a late worker ErrorEvent arrives during/after teardown, silenced onerror prevents throw.
+  let prevented = false;
+  h.fakeWorker.onerror({preventDefault() {prevented = true;}});
+  assert.equal(prevented, true);
+  assert.equal(h.getWorkerErrorThrown(), false);
+
   await clock.advance(250);
   await Promise.all([p1, p2]);
   assert.equal(stop1, true);
@@ -338,19 +378,34 @@ test('Play boot deadline slides during active Slow 3G disc IO and startup abort 
   assert.equal(abortH.getTerminated(), 1);
 });
 
-test('Play crash latch after disc IO abort or Emscripten onAbort prevents unsafe C++ calls', async () => {
+test('Play crash latch terminates pthreads before isDone flips on disc IO abort and blocks unsafe C++ calls', async () => {
   const clock = createClock();
+  let isDoneAtTerminate = null;
   const h = await createPlayHarness({
     clock,
     readIntoImpl: () => Promise.reject(Error('CONTENT_IO_ABORTED')),
   });
   const handle = await h.createRetromPlay(h.options);
+  const mod = h.getModule();
+  const origTerminate = mod.PThread.terminateAllThreads.bind(mod.PThread);
+  mod.PThread.terminateAllThreads = () => {
+    isDoneAtTerminate = mod.discImageDevice.isDone();
+    origTerminate();
+  };
   const requestsBefore = h.requests.length;
 
-  h.getModule().discImageDevice.read(0, 0, 64);
+  mod.discImageDevice.read(0, 0, 64);
   await clock.flushMicrotasks();
   assert.equal(h.failures.length, 1);
+  assert.equal(h.getTerminated(), 1, 'fatal disc IO abort must terminate pthreads immediately');
+  assert.equal(isDoneAtTerminate, false, 'pthreads must terminate BEFORE isDone() wakes C++ to throw');
   assert.equal(handle.frameCount(), 0);
+
+  // Late worker ErrorEvent after disc IO abort must stay silenced.
+  let prevented = false;
+  h.fakeWorker.onerror({preventDefault() {prevented = true;}});
+  assert.equal(prevented, true);
+  assert.equal(h.getWorkerErrorThrown(), false);
 
   // Subsequent pause/resume fail closed cleanly without issuing C++ retromRequest calls.
   await assert.rejects(() => handle.pause(), /CONTENT_IO_ABORTED/);
