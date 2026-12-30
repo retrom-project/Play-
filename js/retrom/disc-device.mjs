@@ -1,7 +1,7 @@
 export const contentAbi = 'content-io-v1';
 export const contractSha256 = 'e1f59c8e5e6c1175444a09c0e8c8c4095a3be6d6c3d836a1c594e4f67f026e21';
-/** One native polling operation; all acquisition and caching belong to the Provider Reader. */
-export function discDevice(module, reader, reportFailure) {
+/** One native polling operation; all acquisition, caching, and outage waits belong to the Provider Reader. */
+export function discDevice(module, reader, reportFailure, onIo) {
   let done = true, failed = false, closed = false, active;
   const failure = error => {
     if (failed || closed) return;
@@ -9,12 +9,10 @@ export function discDevice(module, reader, reportFailure) {
   };
   const check = signal => {if (closed || failed || signal.aborted) throw signal.reason ?? Error('CONTENT_IO_ABORTED');};
   const run = async (pointer, offset, size, controller) => {
-    const deadline = performance.now() + 15000;
-    const timer = setTimeout(() => controller.abort(Error('CONTENT_IO_TIMEOUT')), 15000);
+    onIo?.('start');
     try {
       for (let copied = 0; copied < size;) {
         check(controller.signal);
-        if (performance.now() >= deadline) throw Error('CONTENT_IO_TIMEOUT');
         const count = Math.min(262144, size - copied), bytes = new Uint8Array(count);
         const read = await cancellable(reader.readInto(offset + copied, bytes, controller.signal), controller.signal);
         check(controller.signal);
@@ -25,7 +23,13 @@ export function discDevice(module, reader, reportFailure) {
       }
       check(controller.signal);
       if (!size) await cancellable(reader.readInto(offset, new Uint8Array(), controller.signal), controller.signal);
-    } catch (error) {failure(error);} finally {clearTimeout(timer); active = undefined; done = true;}
+    } catch (error) {
+      onIo?.('error', error);
+      failure(error);
+    } finally {
+      active = undefined; done = true;
+      onIo?.('end');
+    }
   };
   return {
     read(pointer, offset, size) {
@@ -41,7 +45,8 @@ export function discDevice(module, reader, reportFailure) {
     },
     getFileSize: () => reader.sizeBytes,
     isDone: () => done,
-    hasError: () => failed,
+    isIoActive: () => !done,
+    hasError: () => failed || closed,
     close() {closed = true; active?.abort(Error('CONTENT_IO_ABORTED'));},
   };
 }
